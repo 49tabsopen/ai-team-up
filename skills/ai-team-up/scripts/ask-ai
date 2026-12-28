@@ -1,0 +1,534 @@
+#!/usr/bin/env python3
+"""ask-ai: ask Claude, GPT (Codex) and Gemini (Antigravity) from one command.
+
+  ask-ai check                                   what is installed and signed in
+  ask-ai gemini "Name three risks of this plan"  one AI
+  ask-ai all --file question.txt                 the same question to all three
+  ask-ai gpt,gemini --dir . "Review plan.md"     let them read one folder
+
+Helpers can read and answer. They cannot edit files. Without --dir they get an empty folder.
+Exit codes: 0 all answered, 1 nobody answered, 2 bad usage or refused, 3 only some answered.
+"""
+import argparse, concurrent.futures as cf, fnmatch, json, os, re, secrets, shutil, signal, socket
+import stat, subprocess, sys, tempfile, threading
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+DEV_TOOLS = os.path.realpath("/var/db/xcode_select_link")  # where macOS keeps git
+MAX_PROMPT = 100_000   # bytes; Gemini's app takes the question as an argument, and systems cap those
+MAX_ENTRIES = 300_000  # files and folders checked for secrets before giving up
+MAX_SECRETS = 500
+
+APPS = {
+    "claude": {"name": "Claude", "cmd": "claude", "status": ["auth", "status"], "login": "claude auth login",
+               "install": "https://code.claude.com/docs/en/setup",
+               "models": "run `claude`, then type /model"},
+    "gpt": {"name": "GPT", "cmd": "codex", "status": ["login", "status"], "login": "codex login",
+            "install": "https://learn.chatgpt.com/docs/cli",
+            "models": "run `codex`, then type /model"},
+    "gemini": {"name": "Gemini", "cmd": "agy", "status": ["login", "--status"], "login": "agy login",
+               "install": "https://antigravity.google/docs/cli/getting-started",
+               "models": "run `agy models`"},
+}
+
+# File names that usually hold passwords or keys. Helpers are blocked from these inside --dir.
+SECRET_NAMES = [".env*", "*.env", "env.local", "*.pem", "*.key", "*.p8", "*.p12", "*.pfx", "*.ppk", "*.keystore", "*.jks",
+                "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", ".netrc", ".npmrc", ".pypirc", ".pgpass",
+                ".git-credentials", ".htpasswd", ".dockercfg", ".vault_pass*", "kubeconfig", "*.ovpn",
+                ".ssh", ".aws", ".kube", ".docker", ".gnupg", ".secret", ".secrets", "credentials", "client_secret*.json",
+                "auth.json", "token.json", "tokens.json", "passwords", "password*.txt", "password*.csv", "password*.json", "password*.md",
+                *(f"{n}.{x}" for n in ("credentials", "secret", "secrets") for x in ("json", "yml", "yaml", "toml", "ini", "csv", "txt", "xml")),
+                "service-account*.json", "service_account*.json", "*.tfstate", "*.tfvars", "*.kdbx"]
+NOT_SECRET = [".env.example", ".env.sample", ".env.template", "*.pub"]
+
+# Settings of the Claude Code session that started us. Passed on, they would confuse a second Claude.
+# These few hold a sign-in or a chosen provider, so they stay.
+KEEP_ENV = {"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY", "CODEX_HOME", "CODEX_API_KEY"}
+
+
+class Failed(Exception):
+    pass
+
+
+# ---------- running the apps ----------
+_lock, _running, _stopping = threading.Lock(), set(), False
+_temps = set()  # our own temporary files and folders, removed even when we are stopped
+
+
+def kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_all(signum, _frame):
+    """If we are stopped, stop the helpers too, so they do not keep using the plan."""
+    global _stopping
+    _stopping = True
+    for p in list(_running):
+        kill_group(p)
+    for t in list(_temps):
+        shutil.rmtree(t, ignore_errors=True) if os.path.isdir(t) else os.path.exists(t) and os.unlink(t)
+    os._exit(128 + signum)
+
+
+def run(cmd, cwd, env, timeout, stdin=None):
+    """Run without a shell, in its own process group, so a timeout also stops anything it started."""
+    path = shutil.which(cmd[0])
+    if not path:
+        raise Failed(f"'{cmd[0]}' is not installed or not on PATH. Run: ask-ai check")
+    if _stopping:
+        raise Failed("stopped")
+    try:
+        p = subprocess.Popen([path] + cmd[1:], cwd=cwd, env=env, start_new_session=True,
+                             stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise Failed(f"could not start '{cmd[0]}': {e.strerror}")
+    with _lock:
+        _running.add(p)
+    if _stopping:
+        kill_group(p)
+    try:
+        out, err = p.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Failed(f"timed out after {timeout} seconds")
+    finally:
+        kill_group(p)
+        with _lock:
+            _running.discard(p)
+    return p.returncode, out, err
+
+
+def explain(who, text, model):
+    """Turn an app's error into something a person can act on. The original text always stays."""
+    app, low = APPS[who], text.lower()
+    hint = ""
+    if re.search(r"unknown (option|argument)|unexpected argument|flags? provided but not defined|unknown config", low):
+        hint = f"The {app['cmd']} app may be too old or too new for this tool. Try updating it."
+    elif "model" in low and re.search(r"not supported|not found|does not exist|unknown|invalid|not available|"
+                                      r"unavailable|no access|not have access|unrecognized|issue with the selected", low):
+        used = f"the model '{model}'" if model else "its default model"
+        hint = (f"{app['name']} refused {used}. Your plan may not include it. To see the choices, {app['models']}. "
+                f"Then add: --model {who}=NAME")
+    elif re.search(r"usage limit|rate limit|quota|too many requests|hit your limit", low):
+        hint = f"Your {app['name']} plan limit looks used up. Wait for it to reset, or ask the others."
+    elif re.search(r"not logged in|log ?in|sign ?in|unauthorized|401|authenticat", low):
+        hint = f"You may need to sign in. Run: {app['login']}"
+    text = text.strip()[-1200:] or "no error text"
+    return f"{hint}\n{text}" if hint else text
+
+
+def find_json(out):
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"^\s*\{", out, re.M):
+        try:
+            d = dec.raw_decode(out[m.end() - 1:])[0]
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            return d
+    return None
+
+
+# ---------- the three helpers: each returns (answer, blocked steps) ----------
+def ask_claude(job, prompt, model):
+    tools = "WebSearch,WebFetch" if job.web else "Read,Grep,Glob"
+    cmd = ["claude", "-p", "--restricted", "--strict-mcp-config", "--tools", tools,
+           "--settings", json.dumps({"permissions": {"deny": [f"Read(/{glob_safe(p)})" for p in job.secret]
+                                                     + [f"Read(/{glob_safe(p)}/**)" for p in job.secret]}}),
+           "--no-session-persistence", "--output-format", "json"]
+    if job.web:
+        cmd += ["--allowedTools", tools]
+    if job.effort:
+        cmd += ["--effort", job.effort]
+    if model:
+        cmd += ["--model", model]
+    rc, out, err = run(cmd, job.dir, job.env, job.timeout, prompt)
+    d = find_json(out)
+    if rc or d is None or d.get("is_error"):
+        raise Failed(explain("claude", str((d or {}).get("result") or err or out), model))
+    return str(d.get("result") or ""), [x.get("tool_name", "?") for x in d.get("permission_denials") or []]
+
+
+def gpt_access(folder, secret):
+    """Read the system parts its shell needs, nothing in homes, temp folders, apps, logs or caches, then the one folder.
+    The simpler ":minimal" profile is not used: on macOS it let commands write to /tmp (Codex 0.151)."""
+    rules = {":root": "read"}
+    for p in [HOME, "/Users", "/home", "/root", "/Volumes", "/mnt", "/media", "/tmp", "/private/tmp", "/var/tmp",
+              "/private/var", "/var", "/Library", "/Applications", "/opt", "/usr/local", "/srv"]:
+        if os.path.isdir(p):
+            rules[p] = "deny"
+    needed = ["/private/var/select", "/Library/Developer", DEV_TOOLS]  # to start sh and git
+    app = shutil.which("codex")
+    if app:  # the app starts itself again inside its sandbox, and is often installed in the home folder
+        real = os.path.realpath(app)
+        needed.append(real)
+        if "/node_modules/@openai/" in real:  # installed with npm: the real program sits beside the starter script
+            needed.append(real.split("/node_modules/@openai/")[0] + "/node_modules/@openai")
+    for p in needed:
+        if os.path.exists(p):
+            rules[p] = "read"
+    rules[folder] = "read"
+    rules.update({glob_safe(p): "deny" for p in secret})
+    # JSON strings are valid TOML strings once non-ASCII characters are left as they are
+    table = ",".join(f"{json.dumps(k, ensure_ascii=False)}={json.dumps(v)}" for k, v in rules.items())
+    return f"permissions.askai.filesystem={{{table}}}"
+
+
+def ask_gpt(job, prompt, model):
+    app = shutil.which("codex")
+    if not app:
+        raise Failed("'codex' is not installed or not on PATH. Run: ask-ai check")
+    fd, last = tempfile.mkstemp(prefix="ask-ai-")
+    os.close(fd)
+    _temps.add(last)
+    try:
+        # --strict-config: an app too old to know these limits must stop, not run without them
+        # Started by its real path, because the sandbox cannot follow a link that sits in a blocked folder
+        cmd = [os.path.realpath(app), "exec", "--strict-config", "--ignore-user-config", "--ignore-rules",
+               "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", last, "-C", job.dir,
+               "-c", "project_doc_max_bytes=0", "-c", 'approval_policy="never"', "-c", 'default_permissions="askai"',
+               "-c", gpt_access(job.dir, job.secret),
+               "-c", 'shell_environment_policy.inherit="core"',
+               "-c", f"shell_environment_policy.set={{DEVELOPER_DIR={json.dumps(DEV_TOOLS)}}}",
+               "-c", f'web_search="{"live" if job.web else "disabled"}"']
+        for feature in ["apps", "plugins", "hooks", "browser_use", "computer_use", "image_generation", "multi_agent"]:
+            cmd += ["--disable", feature]
+        if job.effort:
+            cmd += ["-c", f'model_reasoning_effort="{job.effort}"']
+        if model:
+            cmd += ["-m", model]
+        rc, out, err = run(cmd + ["-"], job.dir, job.env, job.timeout, prompt)
+        with open(last, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    finally:
+        os.unlink(last)
+        _temps.discard(last)
+    if rc:
+        # The app repeats the question in its error output, so keep only its own error lines
+        lines = list(dict.fromkeys(x for x in err.splitlines() if re.match(r"\s*(error|caused by)\b", x, re.I)))
+        raise Failed(explain("gpt", "\n".join(lines) or err or out, model))
+    return text, []
+
+
+def open_parts(folder, secret):
+    """The folder itself when it holds nothing secret, else only the parts of it that do not. Gemini's app compares names
+    letter by letter, but a Mac disk does not: with the whole folder allowed and only ".env" blocked, ".ENV" was read."""
+    if not any(s.startswith(folder + os.sep) for s in secret):
+        return [folder]
+    out = []
+    for e in sorted(os.scandir(folder), key=lambda e: e.name):
+        if e.path in secret or e.is_symlink() or re.search(r"[*?\[\]{}\\\x00-\x1f]", e.name):
+            continue
+        out += open_parts(e.path, secret) if e.is_dir() else [e.path]
+    return out
+
+
+def gemini_settings(folder, secret, web):
+    """Out of the box the app may read files anywhere on the disk, even with one folder named. These settings limit it
+    to the one folder. Every neighbour of that folder is also named, because a named block is a polite "no" that the
+    helper can work around, while an unnamed one ends its whole answer."""
+    deny = ["command(*)", "unsandboxed(*)", "write_file(*)", "mcp(*)", "execute_url(*)", "download_url(*)"]
+    allow = ["read_url(*)"] if web else []
+    if not web:
+        deny.append("read_url(*)")
+    if folder:
+        parts = open_parts(folder, set(secret))
+        if sum(len(p.encode("utf-8", "replace")) + 16 for p in parts) > 100_000:
+            raise Failed("password files are spread over too many folders there to keep them apart safely. Pick a smaller folder")
+        allow += [f"read_file({p})" for p in parts]
+        deny += [f"read_file({p})" for p in secret]
+        levels, at = [], folder
+        while at != os.path.dirname(at):
+            up = os.path.dirname(at)
+            try:
+                levels.append([e.path for e in os.scandir(up) if e.path != at and not e.is_symlink()
+                         and not re.search(r"[*?()\[\]{}\\\x00-\x1f]", e.name)])
+            except OSError:
+                pass
+            at = up
+        # The command line has a size limit. A crowded level goes last, so it cannot push out the others. Paths that do
+        # not fit are still outside the one folder allowed above, so they stay unreadable: only the "no" is less polite.
+        room = 60_000
+        for level in sorted(levels, key=lambda l: sum(map(len, l))):
+            for p in sorted(level):
+                room -= len(p.encode("utf-8", "replace")) + 16
+                if room < 0:
+                    break
+                deny.append(f"read_file({p})")
+    return {"agentMode": "", "toolPermission": "request-review", "allowNonWorkspaceAccess": False,
+            "permissions": {"deny": deny, "allow": allow}}
+
+
+def list_files(folder, secret, most=400):
+    """Gemini has no tool to list a folder once its shell is off, so it gets a list."""
+    out, hidden = [], set(secret)
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", "__pycache__", ".venv", "venv")
+                         and os.path.join(root, d) not in hidden)
+        for f in sorted(files):
+            if os.path.join(root, f) not in hidden:
+                if len(out) == most:
+                    return out + [f"(only the first {most} files are listed)"]
+                out.append(os.path.relpath(os.path.join(root, f), folder))
+    return out
+
+
+def ask_gemini(job, prompt, model):
+    # The app starts in an empty folder and is only allowed to read the real one. If the real one were its workspace,
+    # it would run any commands listed in that folder's .agents/hooks.json (seen with 1.5.30).
+    if job.folder:
+        names = "\n".join(list_files(job.folder, job.secret))[:20_000]
+        prompt += f"\n\nFor reference, these files are in {job.folder}:\n{names}"
+    with tempfile.TemporaryDirectory(prefix="ask-ai-empty-") as empty:
+        _temps.add(empty)
+        return run_gemini(job, prompt, model, os.path.realpath(empty))
+
+
+def run_gemini(job, prompt, model, cwd):
+    settings = json.dumps(gemini_settings(job.folder, job.secret, job.web), ensure_ascii=False)
+    cmd = ["agy", "--settings", settings, "--disable-slash-commands", "--output-format", "json",
+           "--print-timeout", f"{job.timeout}s"]
+    if job.effort:
+        cmd += ["--effort", job.effort]
+    if model:
+        cmd += ["--model", model]
+    rc, out, err = run(cmd + ["-p", prompt], cwd, job.env, job.timeout + 5)
+    d = find_json(out)
+    if rc or d is None or d.get("status") != "SUCCESS":
+        detail = " ".join(str(x) for x in [(d or {}).get("status"), (d or {}).get("error"), err or (d is None and out)] if x)
+        raise Failed(explain("gemini", detail, model))
+    # The app reports success even when a step was blocked, so pass that on
+    return str(d.get("response") or ""), [x.get("display_name", "?") for x in d.get("denied_actions") or []]
+
+
+ASK = {"claude": ask_claude, "gpt": ask_gpt, "gemini": ask_gemini}
+
+
+# ---------- what they may read ----------
+def glob_safe(path):
+    return re.sub(r"[*?\[\]{}!\\]", "?", path)
+
+
+def check_dir(path):
+    path = os.path.realpath(os.path.expanduser(path))
+    if not os.path.isdir(path):
+        raise ValueError(f"no such folder: {path}")
+    if re.search(r"[*?\[\]{}\\\x00-\x1f\x7f]", path):
+        raise ValueError("that folder's path has characters the apps read as wildcards. Rename it or copy it elsewhere")
+    up = HOME
+    while True:
+        if os.path.samefile(path, up):
+            raise ValueError("that would share your whole home folder or disk. Pick one project folder")
+        if up == os.path.dirname(up):
+            break
+        up = os.path.dirname(up)
+    p = path
+    while p != os.path.dirname(p):
+        parent, name = os.path.split(p)
+        if os.path.samefile(parent, HOME) and (name.startswith(".") or name.lower() == "library"):
+            raise ValueError(f"~/{name} holds settings and passwords, so it is never shared")
+        p = parent
+    return path
+
+
+def find_secrets(top):
+    """Full paths inside `top` that look like they hold passwords or keys."""
+    found, inodes, linked, seen = set(), set(), [], 0
+
+    def hit(name):
+        low = name.lower()
+        return (any(fnmatch.fnmatchcase(low, x) for x in SECRET_NAMES)
+                and not any(fnmatch.fnmatchcase(low, x) for x in NOT_SECRET))
+
+    for root, dirs, files in os.walk(top):
+        seen += len(dirs) + len(files)
+        if seen > MAX_ENTRIES:
+            raise ValueError("that folder is too big to check for password files. Pick a smaller one")
+        for name in dirs + files:
+            full = os.path.join(root, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:  # the same file can have a second, harmless name
+                linked.append((full, (st.st_dev, st.st_ino)))
+            if hit(name):
+                found.add(full)
+                inodes.add((st.st_dev, st.st_ino))
+                real = os.path.realpath(full)
+                if real.startswith(top + os.sep):
+                    found.add(real)
+        dirs[:] = [d for d in dirs if os.path.join(root, d) not in found]
+        if os.path.basename(root) == ".git" and "config" in files:
+            try:
+                with open(os.path.join(root, "config"), errors="replace") as f:
+                    if re.search(r"://[^/\s@]+@|extraheader|password|token", f.read(), re.I):
+                        found.add(os.path.join(root, "config"))
+            except OSError:
+                pass
+    found.update(full for full, inode in linked if inode in inodes)
+    if len(found) > MAX_SECRETS:
+        raise ValueError(f"{len(found)} files there look like passwords or keys. Pick a smaller folder")
+    return sorted(found)
+
+
+# ---------- commands ----------
+def child_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX_")) or k in KEEP_ENV}
+    env["ASK_AI_DEPTH"] = "1"
+    return env
+
+
+def in_sandbox():
+    """An agent's sandbox blocks the network and the sign-ins, and the apps then wrongly look signed out."""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+    except PermissionError:
+        return True
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return False
+
+
+def check():
+    env, ready = child_env(), 0
+    for who, app in APPS.items():
+        print(f"\n{app['name']}  (command: {app['cmd']})")
+        if not shutil.which(app["cmd"]):
+            print(f"  Not installed. Official steps: {app['install']}\n  Then sign in: {app['login']}")
+            continue
+        try:
+            _, out, err = run([app["cmd"], "--version"], None, env, 30)
+            version = clean((out or err).strip().split("\n")[0])[:60]
+            rc, _, _ = run([app["cmd"]] + app["status"], None, env, 30)  # may print an email, so not shown
+        except Failed as e:
+            print(f"  Problem: {e}")
+            continue
+        print(f"  Installed: {version}")
+        if rc:
+            print(f"  Not signed in. Run this yourself: {app['login']}")
+        else:
+            print("  Signed in")
+            ready += 1
+    print(f"\n{ready} of {len(APPS)} ready." + (" One works, two or more is the point." if 0 < ready < len(APPS) else ""))
+    return 0 if ready else 1
+
+
+def clean(text):
+    """Drop control characters, so an answer cannot move the cursor or hide text in a terminal."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text.replace("\r\n", "\n"))
+
+
+def parse_models(values, who):
+    models = {}
+    for v in values or []:
+        name, eq, model = v.partition("=")
+        if not eq:
+            if len(who) > 1:
+                raise ValueError("with several AIs, write --model NAME_OF_AI=MODEL, for example --model gpt=MODEL")
+            name, model = who[0], v
+        if name not in who:
+            raise ValueError(f"--model names '{name}', which is not being asked")
+        if not re.fullmatch(r"[A-Za-z0-9][\w.:/@\[\]-]*", model):
+            raise ValueError(f"not a model name: {model!r}")
+        models[name] = model
+    return models
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ask-ai", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("who", help="check, claude, gpt, gemini, all, or a list such as gpt,gemini")
+    ap.add_argument("question", nargs="*", help="the question, or use --file")
+    ap.add_argument("--file", help="read the question from this file, or - for piped text")
+    ap.add_argument("--dir", help="the one folder they may read (default: none)")
+    ap.add_argument("--web", action="store_true", help="let them search the web (not together with --dir)")
+    ap.add_argument("--effort", choices=["low", "medium", "high"], help="default: whatever each app uses")
+    ap.add_argument("--model", action="append", metavar="AI=MODEL", help="default: whatever each app uses")
+    ap.add_argument("--timeout", type=int, default=540, help="seconds for each AI (default 540)")
+    a = ap.parse_intermixed_args()  # plain parse_args loses the question on Python 3.9 when options come first
+
+    if os.environ.get("ASK_AI_DEPTH"):
+        ap.error("refused: a helper cannot call more helpers")
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, stop_all)
+    if in_sandbox():
+        print("ask-ai: this looks like a sandbox, where the other AIs cannot be reached. Nothing was sent. "
+              "Ask the user to approve this one command outside the sandbox.", file=sys.stderr)
+        return 2
+    if a.who == "check":
+        return check()
+
+    who = list(ASK) if a.who == "all" else list(dict.fromkeys(a.who.split(",")))
+    bad = [w for w in who if w not in ASK]
+    if bad:
+        ap.error(f"unknown AI: {', '.join(bad)}")
+    if bool(a.file) == bool(a.question):
+        ap.error("give the question either as text or with --file")
+    if a.web and a.dir:
+        ap.error("refused: --web with --dir. A web page could trick a helper into sending your files out. "
+                 "Ask about the files and the web separately")
+    if not 1 <= a.timeout <= 3600:
+        ap.error("--timeout must be 1 to 3600 seconds")
+    try:
+        models = parse_models(a.model, who)
+        if a.file == "-":
+            question = sys.stdin.buffer.read().decode("utf-8", "replace")
+        elif a.file:
+            with open(a.file, encoding="utf-8", errors="replace") as f:
+                question = f.read()
+        else:
+            question = " ".join(a.question)
+        question = question.replace("\x00", "").encode("utf-8", "replace").decode()
+        if not question.strip():
+            raise ValueError("the question is empty")
+        if len(question.encode()) > MAX_PROMPT:
+            raise ValueError(f"the question is over {MAX_PROMPT} bytes. Put the long part in a file and use --dir")
+        folder = check_dir(a.dir) if a.dir else None
+        a.secret = find_secrets(folder) if folder else []
+    except (ValueError, OSError) as e:
+        ap.error(str(e))
+
+    if a.secret:
+        print(f"[ask-ai: blocked {len(a.secret)} password or key files in that folder]")
+    empty = None if folder else tempfile.TemporaryDirectory(prefix="ask-ai-empty-")
+    if empty:
+        _temps.add(empty.name)
+    a.folder, a.dir, a.env = folder, folder or os.path.realpath(empty.name), child_env()
+    where = f"You may read files in {a.dir}." if folder else "You have no files to read."
+    prompt = ("You are a read-only helper for another AI. You cannot edit files. " + where + " Answer directly, and "
+              "say what you could not check. The question follows.\n\n" + question)
+
+    # A random tag on each heading, so an answer cannot fake the start of another AI's answer
+    tag, failed = secrets.token_hex(3), []
+    with cf.ThreadPoolExecutor(len(who)) as ex:
+        jobs = {ex.submit(ASK[w], a, prompt, models.get(w)): w for w in who}
+        for job in cf.as_completed(jobs):  # print each as it lands, so a late failure loses nothing
+            w = jobs[job]
+            print(f"\n===== {APPS[w]['name']} [{tag}] =====")
+            try:
+                text, blocked = job.result()
+                note = f"blocked from: {clean(', '.join(map(str, blocked)))}" if blocked else ""
+                if not text.strip():
+                    raise Failed("empty answer" + (f" ({note})" if note else ""))
+                print(clean(text).strip())
+                if note:
+                    print(f"\n[ask-ai warning: {w} was {note}. The answer may be incomplete.]")
+            except Exception as e:  # one broken helper must never lose the others
+                failed.append(w)
+                print(f"[ask-ai error: {w}: {clean(str(e)) or type(e).__name__}]")
+            sys.stdout.flush()
+    if empty:
+        empty.cleanup()
+    print(f"\n===== {len(who) - len(failed)} of {len(who)} answered [{tag}] =====")
+    return 0 if not failed else 1 if len(failed) == len(who) else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
