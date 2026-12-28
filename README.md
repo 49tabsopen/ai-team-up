@@ -31,7 +31,8 @@ mkdir -p ~/.agents/skills && cp -R skills/ai-team-up ~/.agents/skills/
 for you.
 
 ## What you need
-- A Mac with Python 3.9 or later (`python3 --version`). It does not run on Windows.
+- A Mac with Python 3.9 or later (`python3 --version`). Linux should work too. On Windows, use it inside
+  [WSL](https://learn.microsoft.com/windows/wsl/install), with the AI apps installed and signed in there.
 - At least two of these three, one of them the agent you work in:
 
 | AI | App | Install | Sign in |
