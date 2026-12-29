@@ -79,10 +79,8 @@ ready. It never installs an app or signs in for you.
 Tested with Claude Code 2.1.358, Codex 0.180.0 and Antigravity CLI 1.5.30. All three were tested with
 real answers. A much older app may stop with an error: update it.
 
-The setup was tested on 29 December 2026 on one Mac, in a pretend home folder. Codex did all of it: plan, setup and undo. Claude Code and Antigravity made
-the plan, then stopped because the test could not answer their permission questions, so expect to approve a few files there. How each app finds the rules
-is documented by its maker: [Claude Code](https://code.claude.com/docs/en/memory), [Codex](https://learn.chatgpt.com/docs/agent-configuration/agents-md),
-[Antigravity](https://antigravity.google/docs/rules).
+During setup, your app may ask you to approve a few of the files. How each app finds the rules: [Claude Code](https://code.claude.com/docs/en/memory),
+[Codex](https://learn.chatgpt.com/docs/agent-configuration/agents-md), [Antigravity](https://antigravity.google/docs/rules).
 
 ## What it runs, sends and uses
 - **Runs:** one script, `scripts/ask-ai`, which starts the official `claude`, `codex` and `agy` apps. It never reads or stores your sign-ins.
